@@ -6,11 +6,10 @@
 // Neopixel (WS2812B on Waveshare ESP32-S3-Zero)
 #define NEOPIXEL_PIN  21
 
-// I2S PDM TX outputs (TWO_LINE_DAC)
-#define TONE_DOUT1_PIN 1   // ch0
-#define TONE_DOUT2_PIN 2   // ch1
+// I2S PDM TX output (ONE_LINE_DAC)
+#define TONE_DOUT_PIN 1    // PDM_L
 
 // ADC1, непрерывный DMA. Оба пина — ADC1, чтобы не лезть в ADC2.
-// GPIO1/GPIO2 заняты тоном.
-#define ADC_CH0_PIN 4      // ADC1_CH3
-#define ADC_CH1_PIN 5      // ADC1_CH4
+// GPIO1 занят тоном.
+#define ADC_CH0_PIN 4      // ADC1_CH3 = ADC_SENSE_L
+#define ADC_CH1_PIN 6      // ADC1_CH5 = ADC_ANODE_L

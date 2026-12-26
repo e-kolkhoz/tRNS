@@ -5,22 +5,19 @@
 #include <driver/i2s_types.h>
 #include <soc/clk_tree_defs.h>
 
-// Двухканальный тон-генератор поверх I2S PDM TX (TWO_LINE_DAC).
-// Каждый канал = независимый предрасчитанный кольцевой буфер ("луп") + gain.
+// Одноканальный тон-генератор поверх I2S PDM TX (ONE_LINE_DAC).
+// Канал = предрасчитанный кольцевой буфер ("луп") + gain.
 //
-//   ch0 → GPIO1
-//   ch1 → GPIO2
+//   GPIO1 = PDM_L
 //
 // Архитектура и обоснование — TODO.md.
 //
 // Использование:
 //   ToneGen::begin(384000);
-//   ToneGen::setSineLoop(0, 640.0f,   ToneGen::ampToGainQ15(1.0f));
-//   ToneGen::setSineLoop(1, 64000.0f, ToneGen::ampToGainQ15(1.5f));
+//   ToneGen::setSineLoop(640.0f, ToneGen::ampToGainQ15(1.0f));
 
 class ToneGen {
 public:
-    static constexpr int     CHANNELS = 2;
     static constexpr int32_t Q15_ONE  = 32768;
 
     // Опорное напряжение на выходе PDM (после RC ФНЧ) при int16 = full scale.
@@ -55,10 +52,13 @@ public:
 
     // Сменить содержимое канала на новый синус.
     // freq_hz берётся как есть, реальная частота = sample_rate / round(sample_rate/freq_hz).
-    static bool setSineLoop(int ch, float freq_hz, int32_t gain_q15);
+    static bool setSineLoop(float freq_hz, int32_t gain_q15);
+
+    // Заменить содержимое канала на постоянный уровень (tDCS). volts — смещение от середины PDM, со знаком.
+    static bool setDc(float volts);
 
     // Мгновенно поменять усиление канала.
-    static void setGain(int ch, int32_t gain_q15);
+    static void setGain(int32_t gain_q15);
 
     static uint32_t sampleRate();
 

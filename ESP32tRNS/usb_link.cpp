@@ -18,7 +18,7 @@ USBCDC& port() {
 ToneGen::Config s_cfg = {};
 bool            s_tone_ready = false;
 esp_err_t       s_tone_err   = ESP_ERR_INVALID_STATE;
-bool            s_on[2]      = { false, false };
+bool            s_on         = false;
 
 char s_line[80];
 int  s_len = 0;
@@ -32,8 +32,8 @@ void led() {
         rgbLedWrite(NEOPIXEL_PIN, 40, 0, 0);
         return;
     }
-    if (s_on[0] || s_on[1]) rgbLedWrite(NEOPIXEL_PIN, 0, 24, 0);
-    else                    rgbLedWrite(NEOPIXEL_PIN, 0, 0, 16);
+    if (s_on) rgbLedWrite(NEOPIXEL_PIN, 0, 24, 0);
+    else      rgbLedWrite(NEOPIXEL_PIN, 0, 0, 16);
 }
 
 bool writeAll(const uint8_t* p, size_t n) {
@@ -49,7 +49,7 @@ bool writeAll(const uint8_t* p, size_t n) {
 void sendAdc() {
     static int16_t snap[2][AdcCap::N];
     AdcCap::copy(snap[0], snap[1]);
-    port().printf("#ADC n=%d fs=%u\n", AdcCap::N, (unsigned)AdcCap::FS_HZ);
+    port().printf("#ADC n=%d fs=%u unit=mV\n", AdcCap::N, (unsigned)AdcCap::fsHz());
     if (!writeAll(reinterpret_cast<uint8_t*>(snap[0]), sizeof(snap[0]))) return;
     writeAll(reinterpret_cast<uint8_t*>(snap[1]), sizeof(snap[1]));
 }
@@ -61,8 +61,19 @@ void replyPing() {
     port().printf("PONG tone=%s adc=%s\n", tone, adc);
 }
 
+bool ensureTone() {
+    if (s_tone_ready) return true;
+    s_tone_err = ToneGen::begin(s_cfg);
+    s_tone_ready = (s_tone_err == ESP_OK);
+    if (!s_tone_ready) {
+        led();
+        port().printf("ERR tone %s\n", esp_err_to_name(s_tone_err));
+        return false;
+    }
+    return true;
+}
+
 void handle(char* line) {
-    int ch = 0;
     float hz = 0, amp = 0;
 
     if (strcmp(line, "ping") == 0) {
@@ -81,47 +92,32 @@ void handle(char* line) {
         return;
     }
     if (strcmp(line, "stop") == 0) {
-        if (s_tone_ready) {
-            ToneGen::setGain(0, 0);
-            ToneGen::setGain(1, 0);
-        }
-        s_on[0] = s_on[1] = false;
+        if (s_tone_ready) ToneGen::setGain(0);
+        s_on = false;
         led();
         port().println("OK stop");
         return;
     }
-    if (sscanf(line, "stop %d", &ch) == 1 && strchr(line, '.') == nullptr) {
-        if (ch < 0 || ch >= ToneGen::CHANNELS) {
-            port().println("ERR ch");
+    if (sscanf(line, "dc %f", &amp) == 1) {
+        if (!ensureTone()) return;
+        if (!ToneGen::setDc(amp)) {
+            port().println("ERR dc");
             return;
         }
-        if (s_tone_ready) ToneGen::setGain(ch, 0);
-        s_on[ch] = false;
+        s_on = true;
         led();
-        port().printf("OK stop %d\n", ch);
+        port().printf("OK dc %.3f\n", amp);
         return;
     }
-    if (sscanf(line, "tone %d %f %f", &ch, &hz, &amp) == 3) {
-        if (ch < 0 || ch >= ToneGen::CHANNELS) {
-            port().println("ERR ch");
-            return;
-        }
-        if (!s_tone_ready) {
-            s_tone_err = ToneGen::begin(s_cfg);
-            s_tone_ready = (s_tone_err == ESP_OK);
-            if (!s_tone_ready) {
-                led();
-                port().printf("ERR tone %s\n", esp_err_to_name(s_tone_err));
-                return;
-            }
-        }
-        if (!ToneGen::setSineLoop(ch, hz, ToneGen::ampToGainQ15(amp))) {
+    if (sscanf(line, "tone %f %f", &hz, &amp) == 2) {
+        if (!ensureTone()) return;
+        if (!ToneGen::setSineLoop(hz, ToneGen::ampToGainQ15(amp))) {
             port().println("ERR tone");
             return;
         }
-        s_on[ch] = true;
+        s_on = true;
         led();
-        port().printf("OK tone %d %.2f %.3f\n", ch, hz, amp);
+        port().printf("OK tone %.2f %.3f\n", hz, amp);
         return;
     }
     port().println("ERR cmd");
@@ -131,6 +127,8 @@ void handle(char* line) {
 
 void UsbLink::begin(const ToneGen::Config& cfg) {
     s_cfg = cfg;
+    s_tone_err = ToneGen::begin(s_cfg);
+    s_tone_ready = (s_tone_err == ESP_OK);
     port().enableReboot(false);
     port().setTxTimeoutMs(2000);
     port().begin();

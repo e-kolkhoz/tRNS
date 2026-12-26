@@ -14,14 +14,18 @@
 
 static std::vector<PresetInfo> g_presets;
 
-// Рабочий конфиг PDM: Fpcm=96k, fp/fs=960/480 (ratio=2), bclk_div=8.
+// Рабочий конфиг PDM: fp/fs=960/480 (ratio=2), bclk_div=8.
+// Драйвер PDM TX отбрасывает дробь делителя MCLK, поэтому частота должна делиться нацело:
+// Fpcm = 240 МГц / 2 / 8 / 128 = 117187.5 Гц (при запросе 96000 выходила она же, и тон врал в 1.22 раза).
 static const ToneGen::Config TEST_CFG = {
-    96000, I2S_CLK_SRC_PLL_240M, 960, 480, 8
+    117187, I2S_CLK_SRC_PLL_240M, 960, 480, 8
 };
 
 void setup() {
     // Снять RTC-hold с GPIO0, если прошлый uf2 ушёл через fallback.
     BootControl::init();
+    // PDM в середине держит нулевой ток VCCS; без PDM выходной пин плавает.
+    ToneGen::begin(TEST_CFG);
 
     rgbLedWrite(NEOPIXEL_PIN, 0, 0, 40);
     delay(300);

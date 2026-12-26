@@ -22,45 +22,56 @@ struct Channel {
     std::atomic<int32_t>  gain_q15;
 };
 
-// Одна "тишина" на оба канала при старте — указатель валиден всегда,
+// Одна "тишина" при старте — указатель валиден всегда,
 // loop никогда не nullptr → горячий путь без проверок.
 int16_t  s_zero_sample = 0;
 LoopBuf  s_silence     = { &s_zero_sample, 1 };
 
-Channel  s_ch[ToneGen::CHANNELS];
+Channel  s_ch;
 
 i2s_chan_handle_t s_tx        = nullptr;
 uint32_t          s_rate      = 0;
 TaskHandle_t      s_taskHandle = nullptr;
 
 // Размер чанка, который writer-task отдаёт в I2S за один write.
-// 256 stereo-семплов × 4 байта = 1 КБ. На 384 кГц это ~0.67 мс — достаточно
+// 256 моно-семплов × 2 байта = 512 Б. На 384 кГц это ~0.67 мс — достаточно
 // мелко, чтобы DMA-кольцо не голодало, и достаточно крупно, чтоб не дёргать ОС.
 static constexpr int CHUNK_FRAMES = 256;
 
 void writerTask(void*) {
-    int16_t buf[CHUNK_FRAMES * 2];
+    int16_t buf[CHUNK_FRAMES];
     for (;;) {
-        // Снимок указателей атомарно (loop может быть подменён в setSineLoop).
-        LoopBuf* l0 = s_ch[0].loop.load(std::memory_order_acquire);
-        LoopBuf* l1 = s_ch[1].loop.load(std::memory_order_acquire);
-        int32_t  g0 = s_ch[0].gain_q15.load(std::memory_order_relaxed);
-        int32_t  g1 = s_ch[1].gain_q15.load(std::memory_order_relaxed);
+        // Снимок указателя атомарен (loop может быть подменён в setSineLoop).
+        LoopBuf* l = s_ch.loop.load(std::memory_order_acquire);
+        int32_t  g = s_ch.gain_q15.load(std::memory_order_relaxed);
+        if (s_ch.pos >= l->size) s_ch.pos = 0;
 
         for (int i = 0; i < CHUNK_FRAMES; ++i) {
-            int16_t s0 = (int16_t)(((int32_t)l0->data[s_ch[0].pos] * g0) >> 15);
-            int16_t s1 = (int16_t)(((int32_t)l1->data[s_ch[1].pos] * g1) >> 15);
-
-            if (++s_ch[0].pos >= l0->size) s_ch[0].pos = 0;
-            if (++s_ch[1].pos >= l1->size) s_ch[1].pos = 0;
-
-            buf[i * 2 + 0] = s0;
-            buf[i * 2 + 1] = s1;
+            buf[i] = (int16_t)(((int32_t)l->data[s_ch.pos] * g) >> 15);
+            if (++s_ch.pos >= l->size) s_ch.pos = 0;
         }
 
         size_t written = 0;
         i2s_channel_write(s_tx, buf, sizeof(buf), &written, portMAX_DELAY);
     }
+}
+
+bool installLoop(int16_t* data, uint32_t size, int32_t gain_q15) {
+    LoopBuf* lb = (LoopBuf*)heap_caps_malloc(sizeof(LoopBuf), MALLOC_CAP_8BIT);
+    if (!lb) { heap_caps_free(data); return false; }
+    lb->data = data;
+    lb->size = size;
+
+    LoopBuf* old = s_ch.loop.exchange(lb, std::memory_order_acq_rel);
+    s_ch.gain_q15.store(gain_q15, std::memory_order_relaxed);
+
+    // Старый буфер мог ещё читаться writer-task'ом — даём ей пройти один цикл.
+    if (old && old != &s_silence) {
+        vTaskDelay(pdMS_TO_TICKS(20));
+        heap_caps_free(old->data);
+        heap_caps_free(old);
+    }
+    return true;
 }
 
 }  // namespace
@@ -97,11 +108,11 @@ void ToneGen::tryAll(const Config* configs, size_t n, esp_err_t* out_errs) {
         i2s_pdm_tx_config_t pdm_cfg = {
             .clk_cfg  = I2S_PDM_TX_CLK_DAC_DEFAULT_CONFIG(cfg.sample_rate),
             .slot_cfg = I2S_PDM_TX_SLOT_DAC_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_16BIT,
-                                                           I2S_SLOT_MODE_STEREO),
+                                                           I2S_SLOT_MODE_MONO),
             .gpio_cfg = {
                 .clk          = I2S_GPIO_UNUSED,
-                .dout         = (gpio_num_t)TONE_DOUT1_PIN,
-                .dout2        = (gpio_num_t)TONE_DOUT2_PIN,
+                .dout         = (gpio_num_t)TONE_DOUT_PIN,
+                .dout2        = I2S_GPIO_UNUSED,
                 .invert_flags = { .clk_inv = 0 },
             },
         };
@@ -109,6 +120,7 @@ void ToneGen::tryAll(const Config* configs, size_t n, esp_err_t* out_errs) {
         if (cfg.up_sample_fp) pdm_cfg.clk_cfg.up_sample_fp = cfg.up_sample_fp;
         if (cfg.up_sample_fs) pdm_cfg.clk_cfg.up_sample_fs = cfg.up_sample_fs;
         if (cfg.bclk_div)     pdm_cfg.clk_cfg.bclk_div     = cfg.bclk_div;
+        pdm_cfg.slot_cfg.hp_en = false;
 
         err = i2s_channel_init_pdm_tx_mode(tx, &pdm_cfg);
         out_errs[i] = err;
@@ -120,11 +132,9 @@ esp_err_t ToneGen::begin(const Config& cfg) {
     if (s_tx) return ESP_OK;
 
     s_rate = cfg.sample_rate;
-    for (int i = 0; i < CHANNELS; ++i) {
-        s_ch[i].loop.store(&s_silence);
-        s_ch[i].pos = 0;
-        s_ch[i].gain_q15.store(0);
-    }
+    s_ch.loop.store(&s_silence);
+    s_ch.pos = 0;
+    s_ch.gain_q15.store(0);
 
     i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_AUTO, I2S_ROLE_MASTER);
     chan_cfg.dma_desc_num  = 6;
@@ -137,11 +147,11 @@ esp_err_t ToneGen::begin(const Config& cfg) {
     i2s_pdm_tx_config_t pdm_cfg = {
         .clk_cfg  = I2S_PDM_TX_CLK_DAC_DEFAULT_CONFIG(cfg.sample_rate),
         .slot_cfg = I2S_PDM_TX_SLOT_DAC_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_16BIT,
-                                                       I2S_SLOT_MODE_STEREO),
+                                                       I2S_SLOT_MODE_MONO),
         .gpio_cfg = {
             .clk          = I2S_GPIO_UNUSED,
-            .dout         = (gpio_num_t)TONE_DOUT1_PIN,
-            .dout2        = (gpio_num_t)TONE_DOUT2_PIN,
+            .dout         = (gpio_num_t)TONE_DOUT_PIN,
+            .dout2        = I2S_GPIO_UNUSED,
             .invert_flags = { .clk_inv = 0 },
         },
     };
@@ -150,6 +160,7 @@ esp_err_t ToneGen::begin(const Config& cfg) {
     if (cfg.up_sample_fp) pdm_cfg.clk_cfg.up_sample_fp = cfg.up_sample_fp;
     if (cfg.up_sample_fs) pdm_cfg.clk_cfg.up_sample_fs = cfg.up_sample_fs;
     if (cfg.bclk_div)     pdm_cfg.clk_cfg.bclk_div     = cfg.bclk_div;
+    pdm_cfg.slot_cfg.hp_en = false;
 
     err = i2s_channel_init_pdm_tx_mode(s_tx, &pdm_cfg);
     if (err != ESP_OK) {
@@ -177,8 +188,7 @@ esp_err_t ToneGen::begin(const Config& cfg) {
     return ESP_OK;
 }
 
-bool ToneGen::setSineLoop(int ch, float freq_hz, int32_t gain_q15) {
-    if (ch < 0 || ch >= CHANNELS) return false;
+bool ToneGen::setSineLoop(float freq_hz, int32_t gain_q15) {
     if (freq_hz <= 0.0f || s_rate == 0) return false;
 
     uint32_t loop_size = (uint32_t)lroundf((float)s_rate / freq_hz);
@@ -196,26 +206,21 @@ bool ToneGen::setSineLoop(int ch, float freq_hz, int32_t gain_q15) {
         data[i] = (int16_t)s;
     }
 
-    LoopBuf* lb = (LoopBuf*)heap_caps_malloc(sizeof(LoopBuf), MALLOC_CAP_8BIT);
-    if (!lb) { heap_caps_free(data); return false; }
-    lb->data = data;
-    lb->size = loop_size;
-
-    LoopBuf* old = s_ch[ch].loop.exchange(lb, std::memory_order_acq_rel);
-    s_ch[ch].gain_q15.store(gain_q15, std::memory_order_relaxed);
-
-    // Старый буфер мог ещё читаться writer-task'ом — даём ей пройти один цикл.
-    if (old && old != &s_silence) {
-        vTaskDelay(pdMS_TO_TICKS(20));
-        heap_caps_free(old->data);
-        heap_caps_free(old);
-    }
-    return true;
+    return installLoop(data, loop_size, gain_q15);
 }
 
-void ToneGen::setGain(int ch, int32_t gain_q15) {
-    if (ch < 0 || ch >= CHANNELS) return;
-    s_ch[ch].gain_q15.store(gain_q15, std::memory_order_relaxed);
+bool ToneGen::setDc(float volts) {
+    if (s_rate == 0) return false;
+
+    int16_t* data = (int16_t*)heap_caps_malloc(sizeof(int16_t),
+                                               MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL);
+    if (!data) return false;
+    data[0] = (volts < 0.0f) ? -INT16_MAX : INT16_MAX;
+    return installLoop(data, 1, ampToGainQ15(fabsf(volts)));
+}
+
+void ToneGen::setGain(int32_t gain_q15) {
+    s_ch.gain_q15.store(gain_q15, std::memory_order_relaxed);
 }
 
 uint32_t ToneGen::sampleRate() { return s_rate; }
